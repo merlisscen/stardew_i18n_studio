@@ -1,0 +1,4 @@
+# Development-only dependencies.
+# The application itself uses only the Python standard library + tkinter.
+Pillow>=10.0      # make_icon.py
+pyinstaller>=6.0  # build_exe.bat also installs it automatically if missing
