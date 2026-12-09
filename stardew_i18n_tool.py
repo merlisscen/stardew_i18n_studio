@@ -19,6 +19,7 @@ for translating and updating SMAPI mod i18n files (default.json / ru.json):
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sys
@@ -26,11 +27,12 @@ import tkinter as tk
 from collections import Counter
 from dataclasses import dataclass, field
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from typing import Dict, List, Optional, Tuple
 
 
 APP_VERSION = "2.3"
 APP_TITLE = f"Stardew i18n Studio v{APP_VERSION} — Extractor · Merger · QA"
+
+logger = logging.getLogger(__name__)
 
 # --- Single-pass JSONC / JSON5 lexer regexes ---
 _JSONC_TOKEN_RE = re.compile(
@@ -75,17 +77,17 @@ def enable_windows_dpi_awareness() -> None:
         import ctypes
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
+        except (AttributeError, OSError):
             ctypes.windll.user32.SetProcessDPIAware()
-    except Exception:
-        pass
+    except (AttributeError, ImportError, OSError) as exc:
+        logger.debug("DPI awareness is unavailable: %s", exc)
 
 
 @dataclass
 class ParseResult:
-    data: Dict[str, str] = field(default_factory=dict)
+    data: dict[str, str] = field(default_factory=dict)
     mode: str = "empty"  # "empty" | "json" | "bulldozer"
-    duplicates: List[str] = field(default_factory=list)
+    duplicates: list[str] = field(default_factory=list)
     non_string_skipped: int = 0
     error_note: str = ""
 
@@ -101,20 +103,20 @@ class QAIssue:
 class AnalysisResult:
     old_tr: ParseResult
     new_orig: ParseResult
-    old_orig: Optional[ParseResult]
-    new_keys: Dict[str, str]
-    changed_orig: Dict[str, Tuple[str, str, str]]  # key -> (old_orig, new_orig, cur_tr)
-    removed_keys: Dict[str, str]
-    untranslated: Dict[str, str]
-    merged: Dict[str, str]
-    qa_issues: List[QAIssue]
+    old_orig: ParseResult | None
+    new_keys: dict[str, str]
+    changed_orig: dict[str, tuple[str, str, str]]  # key -> (old_orig, new_orig, cur_tr)
+    removed_keys: dict[str, str]
+    untranslated: dict[str, str]
+    merged: dict[str, str]
+    qa_issues: list[QAIssue]
 
 
 # ============================================================================
 # Core Parsing Engine (JSONC + Bulldozer v2)
 # ============================================================================
 
-def read_text_smart(file_path: str) -> Tuple[str, str]:
+def read_text_smart(file_path: str) -> tuple[str, str]:
     """Read text file trying common encodings (UTF-8-SIG, UTF-8, UTF-16, CP1251)."""
     with open(file_path, "rb") as f:
         raw = f.read()
@@ -166,12 +168,12 @@ def parse_i18n_text(raw_text: str) -> ParseResult:
     no_comments = strip_jsonc_comments(cleaned_raw)
     json_ready = remove_trailing_commas(no_comments)
 
-    dup_keys: List[str] = []
+    dup_keys: list[str] = []
     non_str_count = 0
 
-    def _pairs_hook(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
+    def _pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
         seen = set()
-        out: Dict[str, object] = {}
+        out: dict[str, object] = {}
         for k, v in pairs:
             if k in seen:
                 dup_keys.append(k)
@@ -182,7 +184,7 @@ def parse_i18n_text(raw_text: str) -> ParseResult:
     try:
         obj = json.loads(json_ready, object_pairs_hook=_pairs_hook)
         if isinstance(obj, dict):
-            flat: Dict[str, str] = {}
+            flat: dict[str, str] = {}
             for k, v in obj.items():
                 if isinstance(v, str):
                     flat[str(k)] = v
@@ -200,8 +202,8 @@ def parse_i18n_text(raw_text: str) -> ParseResult:
         parse_err = "Корень JSON не является объектом { ... }"
 
     # Fallback: Bulldozer v2 (handles snippets, missing braces/commas, broken syntax)
-    data: Dict[str, str] = {}
-    b_dups: List[str] = []
+    data: dict[str, str] = {}
+    b_dups: list[str] = []
     for m in _PAIR_RE.finditer(no_comments):
         k = _decode_json_string(m.group(1))
         v = _decode_json_string(m.group(2))
@@ -230,7 +232,7 @@ def _strip_all_tokens(text: str) -> str:
     return s
 
 
-def _extract_tokens(text: str) -> Dict[str, Counter]:
+def _extract_tokens(text: str) -> dict[str, Counter]:
     no_mustache = _TOKEN_MUSTACHE_RE.sub("", text)
     return {
         "mustache": Counter(_TOKEN_MUSTACHE_RE.findall(text)),
@@ -240,9 +242,9 @@ def _extract_tokens(text: str) -> Dict[str, Counter]:
     }
 
 
-def check_stardew_tokens(key: str, orig: str, trans: str) -> List[QAIssue]:
+def check_stardew_tokens(key: str, orig: str, trans: str) -> list[QAIssue]:
     """Validate that Stardew Valley / SMAPI control tokens survived translation intact."""
-    issues: List[QAIssue] = []
+    issues: list[QAIssue] = []
     if not orig and not trans:
         return issues
 
@@ -300,11 +302,11 @@ def analyze_i18n(
     old_orig = parse_i18n_text(raw_old_orig) if raw_old_orig.strip() else None
     patch_tr = parse_i18n_text(raw_new_tr_patch) if raw_new_tr_patch.strip() else None
 
-    new_keys: Dict[str, str] = {}
-    changed_orig: Dict[str, Tuple[str, str, str]] = {}
-    untranslated: Dict[str, str] = {}
-    merged: Dict[str, str] = {}
-    qa_issues: List[QAIssue] = []
+    new_keys: dict[str, str] = {}
+    changed_orig: dict[str, tuple[str, str, str]] = {}
+    untranslated: dict[str, str] = {}
+    merged: dict[str, str] = {}
+    qa_issues: list[QAIssue] = []
 
     for d in old_tr.duplicates:
         qa_issues.append(QAIssue(d, "warn", "Дубликат ключа в старом переводе (использовано последнее значение)"))
@@ -335,7 +337,7 @@ def analyze_i18n(
 
             qa_issues.extend(check_stardew_tokens(k, orig_val, cur_tr))
 
-    removed_keys: Dict[str, str] = {
+    removed_keys: dict[str, str] = {
         k: v for k, v in old_tr.data.items() if k not in new_orig.data
     }
 
@@ -357,7 +359,7 @@ def analyze_i18n(
     )
 
 
-def format_dict_output(data: Dict[str, str], full_json: bool = True) -> str:
+def format_dict_output(data: dict[str, str], full_json: bool = True) -> str:
     """Format dict either as valid indented JSON or as bare \"key\": \"val\", lines."""
     if not data:
         return "{}" if full_json else ""
@@ -411,8 +413,8 @@ class Tooltip:
         self.widget = widget
         self.text = text
         self.delay_ms = delay_ms
-        self._after_id: Optional[str] = None
-        self._tip: Optional[tk.Toplevel] = None
+        self._after_id: str | None = None
+        self._tip: tk.Toplevel | None = None
         widget.bind("<Enter>", self._schedule, add="+")
         widget.bind("<Leave>", self._hide, add="+")
         widget.bind("<ButtonPress>", self._hide, add="+")
@@ -445,18 +447,18 @@ class Tooltip:
         lbl.pack()
         self._tip = tip
 
-    def _hide(self, _e: Optional[tk.Event] = None) -> None:
+    def _hide(self, _e: tk.Event | None = None) -> None:
         if self._after_id is not None:
             try:
                 self.widget.after_cancel(self._after_id)
-            except Exception:
-                pass
+            except tk.TclError:
+                logger.debug("Tooltip timer was already cancelled")
             self._after_id = None
         if self._tip is not None:
             try:
                 self._tip.destroy()
-            except Exception:
-                pass
+            except tk.TclError:
+                logger.debug("Tooltip window was already destroyed")
             self._tip = None
 
 
@@ -469,7 +471,7 @@ class StardewI18nApp:
         self._set_window_icon()
 
         self.theme_name = "dark"
-        self.last_result: Optional[AnalysisResult] = None
+        self.last_result: AnalysisResult | None = None
         self.show_3way_var = tk.BooleanVar(value=False)
         self.full_json_var = tk.BooleanVar(value=True)
         self.keep_removed_var = tk.BooleanVar(value=False)
@@ -479,7 +481,7 @@ class StardewI18nApp:
         try:
             self.style.theme_use("clam")
         except tk.TclError:
-            pass
+            logger.debug("ttk theme 'clam' is unavailable; using the platform default")
 
         self._build_ui()
         self._apply_theme()
@@ -490,8 +492,8 @@ class StardewI18nApp:
         if os.path.exists(ico):
             try:
                 self.root.iconbitmap(ico)
-            except Exception:
-                pass
+            except (OSError, tk.TclError) as exc:
+                logger.debug("Window icon could not be applied: %s", exc)
 
     # --- UI construction ---
 
@@ -776,7 +778,7 @@ class StardewI18nApp:
 
     def _make_input_panel(
         self, parent: tk.Widget, title: str
-    ) -> Tuple[tk.Frame, scrolledtext.ScrolledText, tk.Label]:
+    ) -> tuple[tk.Frame, scrolledtext.ScrolledText, tk.Label]:
         frame = tk.Frame(parent)
         bar = tk.Frame(frame)
         bar.pack(fill=tk.X, padx=4, pady=(2, 4))
@@ -810,7 +812,7 @@ class StardewI18nApp:
         btn_load.pack(side=tk.RIGHT, padx=(0, 4))
 
         if not hasattr(self, "_panel_buttons"):
-            self._panel_buttons: List[tk.Button] = []
+            self._panel_buttons: list[tk.Button] = []
         self._panel_buttons.extend([btn_load, btn_clr])
         return frame, editor, lbl
 
@@ -855,7 +857,7 @@ class StardewI18nApp:
         elif isinstance(w, tk.Entry):
             w.select_range(0, tk.END)
 
-    def _on_ctrl_keypress(self, event: tk.Event) -> Optional[str]:
+    def _on_ctrl_keypress(self, event: tk.Event) -> str | None:
         """Ensure Ctrl+C/V/X/A/Z/S work identically on Russian and English layouts on Windows."""
         if not (event.state & 0x4):  # Control modifier
             return None
@@ -994,7 +996,7 @@ class StardewI18nApp:
         self.text_new_orig.insert("1.0", a)
 
         # Also swap loaded file suffixes in the two headers so filenames match their new panels
-        def _split_suffix(lbl_text: str) -> Tuple[str, str]:
+        def _split_suffix(lbl_text: str) -> tuple[str, str]:
             if " — " in lbl_text:
                 head, tail = lbl_text.split(" — ", 1)
                 return head, " — " + tail
@@ -1024,10 +1026,10 @@ class StardewI18nApp:
             fname = os.path.basename(path)
             label.config(text=f"{base_title} — {fname} [{enc}]")
             self.status_lbl.config(text=f"Загружен {fname} ({len(content):,} симв., {enc}).")
-        except Exception as exc:
+        except (OSError, ValueError, tk.TclError) as exc:
             messagebox.showerror("Ошибка чтения", f"Не удалось открыть файл:\n{exc}")
 
-    def _active_tab_info(self) -> Tuple[int, scrolledtext.ScrolledText, str]:
+    def _active_tab_info(self) -> tuple[int, scrolledtext.ScrolledText, str]:
         idx = self.notebook.index(self.notebook.select())
         mapping = [
             (0, self.out_new, "new_strings.json"),
@@ -1038,7 +1040,7 @@ class StardewI18nApp:
         ]
         return mapping[idx]
 
-    def _get_unfiltered_tab_content(self, idx: int) -> Optional[str]:
+    def _get_unfiltered_tab_content(self, idx: int) -> str | None:
         if self.last_result is None:
             return None
         full_json = self.full_json_var.get()
@@ -1100,7 +1102,7 @@ class StardewI18nApp:
                 if not content.endswith("\n"):
                     f.write("\n")
             self.status_lbl.config(text=f"Сохранено: {path}")
-        except Exception as exc:
+        except (OSError, ValueError, tk.TclError) as exc:
             messagebox.showerror("Ошибка сохранения", f"Не удалось сохранить файл:\n{exc}")
 
     # --- Analysis & rendering ---
@@ -1145,7 +1147,7 @@ class StardewI18nApp:
             )
         )
 
-    def _filter_dict(self, data: Dict[str, str], query: str) -> Dict[str, str]:
+    def _filter_dict(self, data: dict[str, str], query: str) -> dict[str, str]:
         if not query:
             return data
         q = query.lower()
@@ -1171,7 +1173,7 @@ class StardewI18nApp:
         # 2. Changed (3-way) + Untranslated
         changed_count = len(res.changed_orig) + len(res.untranslated)
         self.notebook.tab(self.tab_changed, text=f"Изменённые / Непереведённые ({changed_count})")
-        changed_lines: List[str] = []
+        changed_lines: list[str] = []
         if res.changed_orig:
             changed_lines.append("=== ИЗМЕНЕНЫ В ОРИГИНАЛЕ (3-way diff) ===")
             for k, (old_o, new_o, cur_t) in res.changed_orig.items():
@@ -1202,7 +1204,7 @@ class StardewI18nApp:
 
         # 5. QA Report
         self.notebook.tab(self.tab_qa, text=f"Проверка токенов QA ({len(res.qa_issues)})")
-        qa_lines: List[str] = []
+        qa_lines: list[str] = []
         if res.old_tr.mode == "bulldozer":
             qa_lines.append(f"[INFO] Старый перевод разобран в режиме Bulldozer v2: {res.old_tr.error_note}")
         if res.new_orig.mode == "bulldozer":
