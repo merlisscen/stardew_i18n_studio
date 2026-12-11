@@ -30,6 +30,7 @@ Desktop.ini
 # Local secrets and certificates
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 *.p12

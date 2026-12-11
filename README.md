@@ -30,6 +30,10 @@ python stardew_i18n_tool.py
 
 Готовый `Stardew_i18n_Studio.exe` в репозитории не хранится (это сборочный артефакт). Его можно собрать самостоятельно (см. ниже) или скачать из GitHub Releases, если сборка опубликована.
 
+## Логирование
+
+Уровень логирования задаётся переменной окружения `LOG_LEVEL` или файлом `.env` рядом со скриптом/EXE. Скопируйте `.env.example` в `.env` и укажите нужный уровень: `DEBUG`, `INFO`, `WARNING`, `ERROR` или `CRITICAL`. По умолчанию используется `WARNING`.
+
 ## Как пользоваться
 
 1. Загрузите старый перевод `ru.json` в поле 1.
@@ -74,6 +78,7 @@ python make_icon.py
 ```text
 stardew_i18n_tool.py          # приложение: парсер, merge, QA и GUI
 tests/test_stardew_i18n.py    # unit-тесты (stdlib unittest)
+.env.example                  # пример настройки уровня логирования
 build_exe.bat                 # сборка Windows EXE через PyInstaller
 make_icon.py                  # генерация app.ico (требует Pillow)
 app.ico                       # иконка приложения

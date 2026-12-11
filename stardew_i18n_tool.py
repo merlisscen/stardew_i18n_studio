@@ -28,7 +28,6 @@ from collections import Counter
 from dataclasses import dataclass, field
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-
 APP_VERSION = "2.3"
 APP_TITLE = f"Stardew i18n Studio v{APP_VERSION} — Extractor · Merger · QA"
 
@@ -83,6 +82,10 @@ def enable_windows_dpi_awareness() -> None:
         logger.debug("DPI awareness is unavailable: %s", exc)
 
 
+class EmptyFileError(ValueError):
+    """Raised when a selected i18n file exists but contains zero bytes."""
+
+
 @dataclass
 class ParseResult:
     data: dict[str, str] = field(default_factory=dict)
@@ -117,9 +120,15 @@ class AnalysisResult:
 # ============================================================================
 
 def read_text_smart(file_path: str) -> tuple[str, str]:
-    """Read text file trying common encodings (UTF-8-SIG, UTF-8, UTF-16, CP1251)."""
+    """Read text trying common encodings; raise EmptyFileError for a zero-byte file."""
     with open(file_path, "rb") as f:
         raw = f.read()
+    if not raw:
+        raise EmptyFileError(
+            f"Файл «{os.path.basename(file_path)}» пуст (0 байт). "
+            "Похоже, он не сохранился или скачался неправильно. "
+            "Выберите корректный JSON-файл SMAPI (default.json или ru.json)."
+        )
     # Check UTF-16 BOM explicitly before UTF-8
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw.decode("utf-16"), "utf-16"
@@ -1026,6 +1035,9 @@ class StardewI18nApp:
             fname = os.path.basename(path)
             label.config(text=f"{base_title} — {fname} [{enc}]")
             self.status_lbl.config(text=f"Загружен {fname} ({len(content):,} симв., {enc}).")
+        except EmptyFileError as exc:
+            self.status_lbl.config(text=f"Файл пуст (0 байт): {os.path.basename(path)}")
+            messagebox.showwarning("Пустой файл", str(exc))
         except (OSError, ValueError, tk.TclError) as exc:
             messagebox.showerror("Ошибка чтения", f"Не удалось открыть файл:\n{exc}")
 
@@ -1223,7 +1235,51 @@ class StardewI18nApp:
         self._set_editor_text(self.out_qa, "\n".join(qa_lines))
 
 
+def _application_dir() -> str:
+    """Directory next to the script (or the EXE) where a local .env is looked up."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def read_log_level() -> int:
+    """Resolve LOG_LEVEL from the environment or a local .env, falling back to WARNING."""
+    raw_value = os.environ.get("LOG_LEVEL", "")
+    if not raw_value:
+        env_path = os.path.join(_application_dir(), ".env")
+        try:
+            with open(env_path, "r", encoding="utf-8-sig") as env_file:
+                for line in env_file:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    if key.strip() == "LOG_LEVEL":
+                        raw_value = value.strip().strip("'\"")
+                        break
+        except (OSError, UnicodeError) as exc:
+            logger.debug("Could not read .env: %s", exc)
+
+    level_name = (raw_value or "WARNING").strip().upper()
+    level = getattr(logging, level_name, None)
+    if not isinstance(level, int):
+        logger.warning("Unknown LOG_LEVEL=%r, falling back to WARNING", raw_value)
+        return logging.WARNING
+    return level
+
+
+def configure_logging() -> None:
+    """Initialize stdlib logging according to LOG_LEVEL (environment or .env)."""
+    level = read_log_level()
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    logger.debug("Logging configured, level=%s", logging.getLevelName(level))
+
+
 def main() -> None:
+    configure_logging()
     enable_windows_dpi_awareness()
     root = tk.Tk()
     StardewI18nApp(root)

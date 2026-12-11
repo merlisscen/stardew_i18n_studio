@@ -103,6 +103,20 @@ class TestStardewI18nStudio(unittest.TestCase):
             self.assertEqual(enc16, "utf-16")
             self.assertEqual(mod.parse_i18n_text(txt16).data, {"a": "Привет"})
 
+    def test_empty_json_file_shows_russian_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p_empty = os.path.join(tmp, "default.json")
+            with open(p_empty, "wb"):
+                pass
+
+            with self.assertRaises(mod.EmptyFileError) as ctx:
+                mod.read_text_smart(p_empty)
+
+            message = str(ctx.exception)
+            self.assertIn("default.json", message)
+            self.assertIn("пуст (0 байт)", message)
+            self.assertIn("JSON-файл SMAPI", message)
+
     def test_sve_25k_performance(self):
         big_old = json.dumps(
             {f"sve.npc.{i}": f"Перевод {i} {{{{Player}}}}$h" for i in range(25000)}, ensure_ascii=False
