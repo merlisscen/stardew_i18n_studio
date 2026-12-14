@@ -55,10 +55,23 @@ _PAIR_RE = re.compile(
 
 # Stardew Valley / SMAPI token patterns for QA validation
 _TOKEN_MUSTACHE_RE = re.compile(r"\{\{[^{}]+\}\}")
+_TOKEN_GENDER_BLOCK_RE = re.compile(r"\$\{[^{}]*\}\$")
 _TOKEN_BRACE_FMT_RE = re.compile(r"\{[0-9a-zA-Z_.:-]+\}")
 # Match portrait/dialogue commands ($h, $b, $q, $r, $1..$9, $neutral), NOT money like $500 or $1000
 _TOKEN_PORTRAIT_RE = re.compile(r"\$(?:[a-zA-Z][a-zA-Z0-9_]*|[0-9](?!\d))")
+_TOKEN_MAIL_ITEM_RE = re.compile(r"%\s*item\b[^%]*%%", re.IGNORECASE)
 _TOKEN_PERCENT_RE = re.compile(r"%[a-zA-Z][a-zA-Z0-9_]*")
+_TOKEN_MAIL_TAG_RE = re.compile(
+    r"\[(?:#|letterbg\s+[^\]]+|textcolor\s+[^\]]+)\]", re.IGNORECASE
+)
+_TOKEN_STARDEW_16_RE = re.compile(
+    r"\[(?:LocalizedText|ItemName|FarmName|GenderedText|NumberWithSeparators|"
+    r"EscapedText|ArticleFor|AchievementName|BuildingName|CharacterName|"
+    r"LocationName|MovieName|QuestName|SkillName|ToolName|WeatherName|"
+    r"PositiveAdjective|NegativeAdjective|CapitalizeFirstLetter|"
+    r"LowercaseFirstLetter|UppercaseFirstLetter)(?:\s[^\]]*)?\]"
+)
+_TOKEN_AT_RE = re.compile(r"@(?![A-Za-z0-9-]+\.[A-Za-z]{2,})")
 _HAS_LATIN_RE = re.compile(r"[A-Za-z]{2,}")
 
 
@@ -232,22 +245,78 @@ def parse_i18n_text(raw_text: str) -> ParseResult:
 # Diff, Merge & Stardew Valley Token QA Engine
 # ============================================================================
 
+def _extract_mustache_tokens(text: str) -> tuple[list[str], str]:
+    """Extract top-level {{...}} tokens (supporting nested {{...}}) and return stripped text."""
+    if "{{" not in text:
+        return [], text
+    tokens: list[str] = []
+    stripped_parts: list[str] = []
+    depth = 0
+    start = -1
+    last_end = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        if i + 1 < n and text[i] == "{" and text[i + 1] == "{":
+            if depth == 0:
+                stripped_parts.append(text[last_end:i])
+                start = i
+            depth += 1
+            i += 2
+            continue
+        if i + 1 < n and text[i] == "}" and text[i + 1] == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and start != -1:
+                tokens.append(text[start : i + 2])
+                last_end = i + 2
+                start = -1
+            i += 2
+            continue
+        i += 1
+    stripped_parts.append(text[last_end:])
+    return tokens, "".join(stripped_parts)
+
+
 def _strip_all_tokens(text: str) -> str:
     """Remove SMAPI/Stardew control tokens before checking if translatable Latin text remains."""
-    s = _TOKEN_MUSTACHE_RE.sub("", text)
-    s = _TOKEN_BRACE_FMT_RE.sub("", s)
-    s = _TOKEN_PORTRAIT_RE.sub("", s)
-    s = _TOKEN_PERCENT_RE.sub("", s)
+    _, s = _extract_mustache_tokens(text)
+    if "[" in s:
+        s = _TOKEN_MAIL_TAG_RE.sub("", s)
+        s = _TOKEN_STARDEW_16_RE.sub("", s)
+    if "$" in s:
+        s = _TOKEN_GENDER_BLOCK_RE.sub("", s)
+        s = _TOKEN_PORTRAIT_RE.sub("", s)
+    if "{" in s:
+        s = _TOKEN_BRACE_FMT_RE.sub("", s)
+    if "%" in s:
+        s = _TOKEN_MAIL_ITEM_RE.sub("", s)
+        s = _TOKEN_PERCENT_RE.sub("", s)
     return s
 
 
 def _extract_tokens(text: str) -> dict[str, Counter]:
-    no_mustache = _TOKEN_MUSTACHE_RE.sub("", text)
+    mustache_list, no_mustache = _extract_mustache_tokens(text)
+    clean_for_braces = _TOKEN_GENDER_BLOCK_RE.sub("", no_mustache) if "${" in no_mustache else no_mustache
+
+    sys_tags: list[str] = []
+    if "[" in text:
+        sys_tags.extend(_TOKEN_MAIL_TAG_RE.findall(text))
+        sys_tags.extend(_TOKEN_STARDEW_16_RE.findall(text))
+
+    mail_items: list[str] = []
+    pct_source = text
+    if "%" in text:
+        mail_items = _TOKEN_MAIL_ITEM_RE.findall(text)
+        if mail_items:
+            pct_source = _TOKEN_MAIL_ITEM_RE.sub("", text)
+
     return {
-        "mustache": Counter(_TOKEN_MUSTACHE_RE.findall(text)),
-        "braces": Counter(_TOKEN_BRACE_FMT_RE.findall(no_mustache)),
-        "portrait": Counter(_TOKEN_PORTRAIT_RE.findall(text)),
-        "percent": Counter(_TOKEN_PERCENT_RE.findall(text)),
+        "mustache": Counter(mustache_list),
+        "braces": Counter(_TOKEN_BRACE_FMT_RE.findall(clean_for_braces)) if "{" in clean_for_braces else Counter(),
+        "portrait": Counter(_TOKEN_PORTRAIT_RE.findall(clean_for_braces)) if "$" in clean_for_braces else Counter(),
+        "percent": Counter(_TOKEN_PERCENT_RE.findall(pct_source)) if "%" in pct_source else Counter(),
+        "mail_item": Counter(mail_items),
+        "sys_tag": Counter(sys_tags),
     }
 
 
@@ -265,6 +334,8 @@ def check_stardew_tokens(key: str, orig: str, trans: str) -> list[QAIssue]:
         "braces": "Плейсхолдер {...}",
         "portrait": "Команда диалога $...",
         "percent": "Подстановка %...",
+        "mail_item": "Тег вложения письма % item ... %%",
+        "sys_tag": "Системный тег [...]",
     }
     for cat, label in labels.items():
         missing = o_tok[cat] - t_tok[cat]
@@ -276,25 +347,70 @@ def check_stardew_tokens(key: str, orig: str, trans: str) -> list[QAIssue]:
             items = ", ".join(sorted(extra.keys()))
             issues.append(QAIssue(key, "error", f"Лишний/изменённый {label}: {items}"))
 
+    # Check '#%' narrative action command in dialogues
+    if "#%" in orig or "#%" in trans:
+        o_hp = orig.count("#%")
+        t_hp = trans.count("#%")
+        if o_hp != t_hp:
+            issues.append(
+                QAIssue(key, "error", f"Не совпадает число команд '#%': в оригинале {o_hp}, в переводе {t_hp}")
+            )
+
     # Check '#' dialogue split count
-    o_hash = orig.count("#")
-    t_hash = trans.count("#")
-    if o_hash != t_hash and (o_hash > 0 or t_hash > 0):
-        issues.append(
-            QAIssue(key, "warn", f"Не совпадает число разделителей '#': в оригинале {o_hash}, в переводе {t_hash}")
-        )
+    if "#" in orig or "#" in trans:
+        o_hash = orig.count("#")
+        t_hash = trans.count("#")
+        if o_hash != t_hash:
+            issues.append(
+                QAIssue(key, "warn", f"Не совпадает число разделителей '#': в оригинале {o_hash}, в переводе {t_hash}")
+            )
 
-    # Check '^' line-break marker in quests/letters
-    o_caret = orig.count("^")
-    t_caret = trans.count("^")
-    if o_caret != t_caret and o_caret > 0:
-        issues.append(
-            QAIssue(key, "warn", f"Не совпадает число переносов '^': в оригинале {o_caret}, в переводе {t_caret}")
-        )
+    # Check '^': gender switch in dialogue or line break in mail (translator may add extra in RU)
+    if "^" in orig:
+        o_caret = orig.count("^")
+        t_caret = trans.count("^")
+        if t_caret < o_caret:
+            issues.append(
+                QAIssue(
+                    key,
+                    "warn",
+                    f"В переводе меньше символов '^' (пол в диалоге / перенос в письме): "
+                    f"в оригинале {o_caret}, в переводе {t_caret}",
+                )
+            )
 
-    # Unbalanced {{ or }}
-    if trans.count("{{") != trans.count("}}"):
-        issues.append(QAIssue(key, "error", "Непарные скобки {{ / }} в переводе"))
+    # Check '@' player-name token
+    if "@" in orig:
+        o_at = len(_TOKEN_AT_RE.findall(orig))
+        t_at = len(_TOKEN_AT_RE.findall(trans))
+        if t_at < o_at:
+            issues.append(
+                QAIssue(key, "warn", "Потерян символ '@' (подстановка имени игрока)")
+            )
+
+    # Check '¦' mail gender separator
+    if "¦" in orig or "¦" in trans:
+        o_bar = orig.count("¦")
+        t_bar = trans.count("¦")
+        if o_bar != t_bar:
+            issues.append(
+                QAIssue(
+                    key,
+                    "warn",
+                    f"Не совпадает число разделителей пола в письмах '¦': в оригинале {o_bar}, в переводе {t_bar}",
+                )
+            )
+
+    # Unbalanced {{ / }} or ${ / }$ (strip {{...}} first so "}}$h" isn't misread as "}$")
+    if "{{" in trans or "}}" in trans:
+        if trans.count("{{") != trans.count("}}"):
+            issues.append(QAIssue(key, "error", "Непарные скобки {{ / }} в переводе"))
+    if "${" in trans or "}$" in trans:
+        _, no_mustache_trans = _extract_mustache_tokens(trans)
+        if ("${" in no_mustache_trans or "}$" in no_mustache_trans) and (
+            no_mustache_trans.count("${") != no_mustache_trans.count("}$")
+        ):
+            issues.append(QAIssue(key, "error", "Непарный гендерный блок ${ / }$ в переводе"))
 
     return issues
 
@@ -379,6 +495,96 @@ def format_dict_output(data: dict[str, str], full_json: bool = True) -> str:
         for k, v in data.items()
     ]
     return "\n".join(lines) + "\n"
+
+
+_STARDEW_TOKEN_RULES = """Справочник синтаксиса и токенов Stardew Valley / SMAPI (1.6+):
+1. Токены подстановки (НЕ переводить и НЕ удалять):
+   - {{ключ}}, {{i18n: ключ}} и аргументы через | внутри {{...}} (напр. {{i18n: today |day={{DayOfWeek}}}}).
+   - {0}, {1}, {2} — числовые плейсхолдеры C#.
+   - %noun, %adj, %farm, %pet, %spouse, %fork и др. подстановки %.
+   - Встроенные токены 1.6 в квадратных скобках: [LocalizedText ...], [ItemName ...], [FarmName], [GenderedText ...], [NumberWithSeparators ...] (переводить содержимое внутри них нельзя; обычные переводимые надписи в скобках вроде [Press E] можно переводить).
+   - Теги писем: [#] (разделитель текста и заголовка письма), [letterbg номер], [textcolor цвет], % item ... %% (вложение предмета/денег — всегда с пробелом после % и %% в конце).
+2. Команды диалогов (структуру и коды #...# сохранять; в вопросах/ответах переводится ТОЛЬКО текст после последнего #):
+   - #$b# (разрыв окна диалога), #$e# (конец реплики), #$c Шанс# (случайный выбор), #$d условие# (ветвление), #% (повествование без портрета).
+   - #$q ID# (вопрос) и #$r ID очки#Текст ответа (например, в «#$r 101 20#Yes!» переводится только «Yes!»).
+3. Коды портретов NPC (ставятся в конце фразы перед #$b#, #$e# или концом строки):
+   - $0 (нейтральный), $1 или $h (счастливый), $2 или $s (грустный), $3 или $u (уникальный), $4 или $l (влюблённый), $5 или $a (злой), а также $6, $7... (доп. портреты).
+   - ВАЖНО: суммы денег в оригинале вроде $500 или $1000 — это НЕ портреты (переводятся как 500з / 1000з).
+4. Пол, имя игрока и переносы:
+   - @ — автоматическая подстановка имени фермера (сохранять!).
+   - ^ в ДИАЛОГАХ делит реплику по полу целиком (мужской^женский); в ПИСЬМАХ одиночный ^ — перенос строки, ^^ — пустая строка.
+   - ${мужской^женский}$ или ${мужской^женский^нейтральный}$ — выбор слова/окончания по полу внутри фразы.
+   - ¦ — разделитель мужского и женского вариантов текста в письмах (слева мужской, справа женский).
+   - \\n — перенос строки; символы <, >, =, +, *, ` в игровом шрифте отображаются как иконки (сердце, стрелка, звезда, монета, кнопка, нота) — не удалять их, если они использованы как значки."""
+
+
+def build_translate_prompt_bundle(strings: dict[str, str]) -> str:
+    """Build a ready-to-paste LLM prompt + valid JSON with new/untranslated strings."""
+    if not strings:
+        return ""
+    json_block = json.dumps(strings, ensure_ascii=False, indent=2)
+    return (
+        "Переведи значения в этом JSON с английского на русский для мода Stardew Valley (SMAPI).\n"
+        "Верни ТОЛЬКО один валидный JSON-объект (без комментариев и лишних пояснений) с точно такими же "
+        "ключами и в том же порядке, чтобы ответ можно было сразу вставить в поле «Патч» и влить в ru.json.\n\n"
+        f"{_STARDEW_TOKEN_RULES}\n\n"
+        "Правила оформления ответа:\n"
+        "- Внутренние двойные кавычки внутри перевода экранируй как \\\".\n"
+        "- Для согласования по роду в русском диалоге можно аккуратно использовать ${мужской^женский}$.\n"
+        "- Переводи живым, естественным русским языком в стиле Stardew Valley.\n\n"
+        f"```json\n{json_block}\n```\n"
+    )
+
+
+def build_qa_audit_prompt_bundle(res: AnalysisResult, max_keys: int = 80) -> str:
+    """Build an LLM audit prompt with original EN, current RU, QA warnings, and full Stardew rules."""
+    if not res.qa_issues:
+        return ""
+
+    grouped: dict[str, list[QAIssue]] = {}
+    for iss in res.qa_issues:
+        grouped.setdefault(iss.key, []).append(iss)
+
+    entries: list[str] = []
+    keys_list = list(grouped.keys())
+    for k in keys_list[:max_keys]:
+        orig_val = res.new_orig.data.get(k)
+        cur_tr = res.merged.get(k)
+        lines = [f"Ключ: {json.dumps(k, ensure_ascii=False)}"]
+        if orig_val is not None:
+            lines.append(f"  [EN оригинал]: {json.dumps(orig_val, ensure_ascii=False)}")
+        if cur_tr is not None:
+            lines.append(f"  [RU перевод] : {json.dumps(cur_tr, ensure_ascii=False)}")
+        for iss in grouped[k]:
+            tag = "ОШИБКА" if iss.kind == "error" else "ПРЕДУПР"
+            lines.append(f"  [QA {tag}]: {iss.message}")
+        entries.append("\n".join(lines))
+
+    truncated_note = ""
+    if len(keys_list) > max_keys:
+        truncated_note = (
+            f"\n(Показаны первые {max_keys} из {len(keys_list)} проблемных ключей.)\n"
+        )
+
+    return (
+        "Проверь замечания QA для перевода мода Stardew Valley (SMAPI).\n"
+        "Ниже даны ТОЛЬКО проблемные ключи: Ключ, Оригинал (EN), Текущий перевод (RU) и список замечаний.\n\n"
+        f"{_STARDEW_TOKEN_RULES}\n\n"
+        "ВАЖНО при аудите:\n"
+        "- Некоторые отличия переводчик мог сделать ЦЕЛЕНАПРАВЛЕННО под русский язык (например, "
+        "добавил ${мужской^женский}$ / ^ в диалоге там, где в английском нет рода, или осознанно "
+        "поправил переносы ^ / \\n в письме). НЕ ломай осознанные решения переводчика!\n"
+        "- Реальные поломки — это переведённые или потерянные {{...}}, {0}, #$b#/#$e#/#$q/#$r/#%, "
+        "пропавшие портреты ($h/$s/$u/$l/$a/$0..$5), сломанные %... / % item ... %%, [letterbg ...], "
+        "[LocalizedText ...], [#], непарные {{ / }} или ${ / }$.\n\n"
+        "Задача:\n"
+        "1. Кратко раздели ключи на «Реально сломано (нужно починить)» и «Ложная тревога (оставить как есть)».\n"
+        "2. В конце выведи ОДИН валидный JSON-объект ТОЛЬКО с теми ключами, которые реально нужно исправить "
+        "(с готовым исправленным русским текстом), чтобы я сразу вставил его в поле «Патч» и влил в ru.json.\n"
+        f"{truncated_note}\n"
+        + "\n\n".join(entries)
+        + "\n"
+    )
 
 
 # ============================================================================
@@ -599,10 +805,10 @@ class StardewI18nApp:
 
         self.btn_analyze = tk.Button(
             self.action_bar,
-            text="▶  АНАЛИЗИРОВАТЬ И СОБРАТЬ  (Ctrl+Enter)",
+            text="▶  Анализировать  (Ctrl+Enter)",
             font=("Segoe UI", 10, "bold"),
             relief=tk.FLAT,
-            padx=18,
+            padx=14,
             pady=7,
             cursor="hand2",
             command=self.run_analysis,
@@ -611,25 +817,47 @@ class StardewI18nApp:
 
         self.btn_copy = tk.Button(
             self.action_bar,
-            text="📋 Копировать вкладку",
+            text="📋 Копировать",
             font=("Segoe UI", 9),
             relief=tk.FLAT,
-            padx=12,
+            padx=10,
             pady=6,
             command=self.copy_active_tab,
         )
-        self.btn_copy.pack(side=tk.LEFT, padx=(10, 0))
+        self.btn_copy.pack(side=tk.LEFT, padx=(8, 0))
 
         self.btn_save = tk.Button(
             self.action_bar,
-            text="💾 Сохранить в .json",
+            text="💾 В .json",
             font=("Segoe UI", 9),
             relief=tk.FLAT,
-            padx=12,
+            padx=10,
             pady=6,
             command=self.save_active_tab,
         )
-        self.btn_save.pack(side=tk.LEFT, padx=(6, 0))
+        self.btn_save.pack(side=tk.LEFT, padx=(5, 0))
+
+        self.btn_copy_prompt_new = tk.Button(
+            self.action_bar,
+            text="✨ Новые + Промпт ИИ",
+            font=("Segoe UI", 9),
+            relief=tk.FLAT,
+            padx=10,
+            pady=6,
+            command=self.copy_new_with_prompt,
+        )
+        self.btn_copy_prompt_new.pack(side=tk.LEFT, padx=(8, 0))
+
+        self.btn_copy_prompt_qa = tk.Button(
+            self.action_bar,
+            text="🔧 QA + Промпт ИИ",
+            font=("Segoe UI", 9),
+            relief=tk.FLAT,
+            padx=10,
+            pady=6,
+            command=self.copy_qa_with_prompt,
+        )
+        self.btn_copy_prompt_qa.pack(side=tk.LEFT, padx=(5, 0))
 
         # Search box + clear button
         self.search_frame = tk.Frame(self.action_bar)
@@ -752,6 +980,8 @@ class StardewI18nApp:
             self.btn_swap,
             self.btn_copy,
             self.btn_save,
+            self.btn_copy_prompt_new,
+            self.btn_copy_prompt_qa,
             self.btn_clear_search,
             self.btn_load_patch,
             self.btn_apply_patch,
@@ -783,6 +1013,16 @@ class StardewI18nApp:
             self.btn_apply_patch,
             "Влить переведённые новые строки из поля «Патч» прямо в итоговый ru.json справа\n"
             "и сразу проверить их токены во вкладке QA.",
+        )
+        Tooltip(
+            self.btn_copy_prompt_new,
+            "Копирует в буфер обмена все новые строки (валидный JSON) + промпт для ИИ\n"
+            "с точными правилами токенов Stardew Valley. Ответ ИИ можно сразу вставить в «Патч».",
+        )
+        Tooltip(
+            self.btn_copy_prompt_qa,
+            "Копирует найденные QA-проблемы (оригинал + перевод + ошибка) + промпт для ИИ,\n"
+            "чтобы ИИ проверил, где реальный баг, а где осознанное решение переводчика, и дал патч.",
         )
 
     def _make_input_panel(
@@ -1073,6 +1313,61 @@ class StardewI18nApp:
         self.root.clipboard_clear()
         self.root.clipboard_append(content)
         self.status_lbl.config(text=f"Скопировано в буфер обмена ({len(content):,} симв.).")
+
+    def copy_new_with_prompt(self) -> None:
+        if self.last_result is None:
+            messagebox.showinfo("Нет анализа", "Сначала нажмите «Анализировать».")
+            return
+
+        target_dict = self.last_result.new_keys
+        kind_label = "новых строк"
+        if not target_dict and self.last_result.untranslated:
+            if messagebox.askyesno(
+                "Новых строк нет",
+                f"Новых ключей нет, но найдено {len(self.last_result.untranslated)} "
+                "непереведённых строк (совпадающих с оригиналом).\n\n"
+                "Скопировать их с промптом для ИИ?",
+            ):
+                target_dict = self.last_result.untranslated
+                kind_label = "непереведённых строк"
+
+        if not target_dict:
+            messagebox.showinfo("Пусто", "Новых строк для перевода не найдено.")
+            return
+
+        bundle = build_translate_prompt_bundle(target_dict)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(bundle)
+        self.status_lbl.config(
+            text=f"Скопировано {len(target_dict)} {kind_label} + промпт Stardew Valley ({len(bundle):,} симв.)."
+        )
+        messagebox.showinfo(
+            "Скопировано в буфер",
+            f"Скопировано {len(target_dict)} {kind_label} + готовый промпт для ИИ!\n\n"
+            "1. Вставьте в чат с ИИ (Ctrl+V).\n"
+            "2. Ответный JSON вставьте во вкладку «Собранный ru.json (Merge)» → поле «Патч» → «Влить ➔».",
+        )
+
+    def copy_qa_with_prompt(self) -> None:
+        if self.last_result is None:
+            messagebox.showinfo("Нет анализа", "Сначала нажмите «Анализировать».")
+            return
+        if not self.last_result.qa_issues:
+            messagebox.showinfo("QA чист", "Замечаний QA не найдено — проверять через ИИ нечего!")
+            return
+
+        bundle = build_qa_audit_prompt_bundle(self.last_result)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(bundle)
+        self.status_lbl.config(
+            text=f"Скопирован аудит QA ({len(self.last_result.qa_issues)} замеч.) + промпт ({len(bundle):,} симв.)."
+        )
+        messagebox.showinfo(
+            "QA + Промпт скопированы",
+            f"Замечаний QA: {len(self.last_result.qa_issues)} шт.\n"
+            "Оригиналы, переводы, ошибки и промпт скопированы в буфер!\n\n"
+            "ИИ покажет, где реальный баг, а где осознанная правка, и выдаст JSON-патч.",
+        )
 
     def save_active_tab(self) -> None:
         idx, widget, default_name = self._active_tab_info()

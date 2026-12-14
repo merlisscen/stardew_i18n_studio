@@ -133,5 +133,68 @@ class TestStardewI18nStudio(unittest.TestCase):
         self.assertLess(dt, 3.0)
 
 
+    def test_gender_switches_16_tags_and_mail_items(self):
+        # Russian translator intentionally adds ${...^...}$ where English had no gender: must NOT warn
+        self.assertEqual(
+            mod.check_stardew_tokens(
+                "dlg.gender",
+                "You are awesome!",
+                "Ты просто ${крутой^крутая}$!",
+            ),
+            [],
+        )
+        # Broken ${ without closing }$ MUST be an error
+        broken_gender = mod.check_stardew_tokens(
+            "dlg.broken_gender",
+            "Hello!",
+            "Привет, ${парень^девушка}!",
+        )
+        self.assertTrue(any(i.kind == "error" for i in broken_gender))
+
+        # Regular translated UI brackets [Нажмите E] must NOT trigger false positives
+        self.assertEqual(
+            mod.check_stardew_tokens("ui.hint", "[Press E] to open", "[Нажмите E], чтобы открыть"),
+            [],
+        )
+        # Broken mail tag [letterbg ...] or % item ... %% or #% MUST trigger errors
+        bad_mail = mod.check_stardew_tokens(
+            "mail.gift",
+            "Take this! % item object 388 50 %%[letterbg 2][#]Gift",
+            "Возьми это![#]Подарок",
+        )
+        msgs = " | ".join(i.message for i in bad_mail)
+        self.assertIn("% item", msgs)
+        self.assertIn("letterbg 2", msgs)
+
+        # Missing ^ when original had ^ is a warning, not an error
+        lost_caret = mod.check_stardew_tokens("dlg.boy_girl", "Good boy^Good girl", "Молодец")
+        self.assertEqual(len(lost_caret), 1)
+        self.assertEqual(lost_caret[0].kind, "warn")
+
+        # Nested {{i18n: ... |arg={{Val}}}} works cleanly
+        self.assertEqual(
+            mod.check_stardew_tokens(
+                "nested",
+                "Today: {{i18n: today |day={{DayOfWeek}}}}",
+                "Сегодня: {{i18n: today |day={{DayOfWeek}}}}",
+            ),
+            [],
+        )
+
+    def test_prompt_builders_for_new_and_qa(self):
+        bundle = mod.build_translate_prompt_bundle({"k1": "Hello @!$h"})
+        self.assertIn('"k1": "Hello @!$h"', bundle)
+        self.assertIn("{{...}}", bundle)
+
+        res = mod.analyze_i18n(
+            json.dumps({"k1": "Привет {{Игрок}}!"}),
+            json.dumps({"k1": "Hello {{Player}}!", "k2": "New line"}),
+        )
+        qa_bundle = mod.build_qa_audit_prompt_bundle(res)
+        self.assertIn('"k1"', qa_bundle)
+        self.assertIn("Hello {{Player}}!", qa_bundle)
+        self.assertIn("ЦЕЛЕНАПРАВЛЕННО", qa_bundle)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
